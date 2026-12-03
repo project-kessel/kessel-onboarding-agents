@@ -303,14 +303,17 @@ new ones when a mapping already exists.
   `add_v1_based_permission`, or `{app}_{resource}_{verb}` for
   `add_unified_permission`; also read `add_v1only_permission` and
   `add_contingent_permission`.
-- From a `.star` file: the same extensions, called positionally with the
-  reporter prepended —
-  `add_v1_based_permission(reporter, app, resource, verb, v2_perm)`, so
-  the v2 name is the **fifth** argument;
-  `add_unified_permission(reporter, app, resource, verb)` yields
-  `{app}_{resource}_{verb}`;
-  `add_contingent_permission(reporter, first, second, contingent)` — the
-  checkable name is `contingent`, never the `_assigned` intermediate.
+- From a `.star` file: the same extensions, called positionally, with the
+  reporter declared once per file as `reporter("{namespace}")` rather than
+  passed per call. `add_v1_based_permission(app, resource, verb, v2_perm)`,
+  so the v2 name is the **last** positional argument;
+  `add_unified_permission(app, resource, verb)` yields
+  `{app}_{resource}_{verb}`; `add_contingent_permission(first, second,
+  contingent)` — the checkable name is `contingent`, never the `_assigned`
+  intermediate. A call may carry a keyword-only `reporter=` override; being
+  keyword-only, it never shifts the positional indices. Confirm the
+  parameter lists against `schema/API.md` in that repo before relying on an
+  index.
 
 Record which generation each mapping came from; Phase 5 reports it.
 
@@ -494,6 +497,12 @@ topic or ask for something else. Good candidates at this stage:
 
 ## Changelog
 
+- 2026-12: Corrected the Starlark wrapper signatures used to extract v2 permission names from an
+  existing `.star`. They described the reporter as a leading positional argument, making the v2
+  name the fifth; the DSL declares the reporter once per file via `reporter(name)`, so the v2
+  name is the last of four. Added the note that a keyword-only `reporter=` override never shifts
+  positional indices, and a pointer to `schema/API.md` upstream rather than trusting the index
+  recorded here.
 - 2026-11: Phase 3 now checks both schema generations. Added
   `--unified-schema <path-or-url>` for `starlark-unified-schema`, extraction
   of v2 permission names from positional `.star` extension calls alongside

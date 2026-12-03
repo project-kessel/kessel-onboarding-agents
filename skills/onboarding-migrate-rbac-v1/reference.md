@@ -81,8 +81,11 @@ already exists in one of two places:
 
 - **Current generation:** a Starlark source in
   `starlark-unified-schema`, as
-  `add_v1_based_permission(reporter, app, resource, verb, v2_perm)` —
-  the v2 name is the fifth positional argument.
+  `add_v1_based_permission(app, resource, verb, v2_perm)` — the v2 name is
+  the last positional argument. The reporter is declared once per file via
+  `reporter(name)`, not passed per call; a keyword-only `reporter=`
+  override, where present, does not shift the positions. Confirm against
+  `schema/API.md` in that repo rather than trusting this index.
 - **Previous generation:** an rbac-config `.ksl` file, as
   `add_v1_based_permission(... v2_perm:'...')`.
 
@@ -377,28 +380,34 @@ discovered in Phase 1b.
 
 ### Variant A (default, permissions-only): `{namespace}.star`
 
-Goes in `starlark-unified-schema/schema/`. Confirm wrapper signatures
-against `schema/extensions/rbac.star` in that repo before writing.
+Goes in `starlark-unified-schema/schema/`. **Take each wrapper's parameter
+list from `schema/API.md` in that repo** (generated from the source
+docstrings by `make docs`, so it is current) or from
+https://project-kessel.github.io/docs/building-with-kessel/how-to/design-permissions/.
+Do not write a call from memory — the signatures live upstream and have
+changed before.
 
 ```python
 load("extensions/rbac.star", "add_v1_based_permission")
 
+reporter("myapp")
+
 # One call per distinct v1 permission found in Phase 1b.
-# Signature: add_v1_based_permission(reporter, app, resource, verb, v2_perm)
-# The reporter (first arg) must match this file's name: myapp.star -> "myapp".
 # v2_perm convention: {app}_{resource_singular}_{action}  (view/update/delete)
-add_v1_based_permission("myapp", "myapp", "myresource", "read", "myapp_myresource_view")
-add_v1_based_permission("myapp", "myapp", "myresource", "write", "myapp_myresource_update")
+add_v1_based_permission("myapp", "myresource", "read", "myapp_myresource_view")
+add_v1_based_permission("myapp", "myresource", "write", "myapp_myresource_update")
 ```
 
-Other wrappers, same positional style — `add_unified_permission(reporter,
-app, resource, verb)`, `add_v1only_permission(reporter, perm)`,
-`add_contingent_permission(reporter, first, second, contingent)`, and
-`expose_host_permission(reporter, v2_perm, host_perm)` from
-`extensions/hbi.star`.
+The other wrappers — `add_unified_permission`, `add_v1only_permission`,
+`add_contingent_permission`, and `expose_host_permission` from
+`extensions/hbi.star` — follow the same positional style. Check their
+parameter lists in `API.md`.
 
-No `version` or `namespace` header — the namespace is the reporter
-argument. Comments use `#`. All argument values must be strings.
+No `version` or `namespace` header — `reporter(name)` carries that,
+declared once before any extension call and matching this file's name
+(`myapp.star` → `reporter("myapp")`). Each wrapper also accepts a
+keyword-only `reporter=` override, which a permissions-only file should not
+need. Comments use `#`. All argument values must be strings.
 
 The PR against `starlark-unified-schema` also needs two Makefile edits,
 or the file is never compiled for release:
@@ -483,5 +492,10 @@ Phase 4 using those names.
 
 ## Changelog
 
+- 2026-12: Fixed the Variant A Starlark scaffold and the v1→v2 mapping background, both of which
+  passed the reporter as a leading positional argument. The DSL uses a file-level `reporter(name)`
+  declaration, so the scaffold did not build and the documented argument index for extracting a
+  v2 name was off by one. Both now point at `schema/API.md` upstream (generated from source
+  docstrings) instead of restating signatures here.
 - 2026-11: Added the **Choosing the schema source** section and a Starlark scaffold variant — permissions-only namespaces now default to a `schema/{namespace}.star` in `starlark-unified-schema` instead of a `.ksl` in rbac-config. Source-of-truth table and the v1→v2 mapping background now cover both generations.
 - 2026-08: Initial version — added to kessel-onboarding plugin alongside `onboarding-migrate-rbac-v1/SKILL.md`. Pattern catalog and call shapes are service- and language-agnostic; minimal schema scaffold used only when no schema-design skill is available in the environment.

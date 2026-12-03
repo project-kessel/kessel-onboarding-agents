@@ -319,38 +319,56 @@ hand-authored JSON Schema (`data/schema/resources/` in inventory-api): one `.sta
 compiles to **both** downstream artifacts. The two generations interoperate during migration —
 a service can author in Starlark while the services it depends on are still hand-authored KSL.
 
-Authoritative references:
+### Where the authoritative answers live — read these, do not trust a copy
 
-| Topic | Source |
+The DSL is owned upstream and changes there. This section deliberately does **not** restate
+wrapper signatures, the symbol list, or the build procedure: a stale copy of an upstream fact
+fails silently, and that has already happened once here (a signature table in this file described
+`reporter` as the first positional argument long after the DSL had moved it to a file-level
+`reporter()` declaration, so generated `.star` files would not build).
+
+| Question | Read |
 |---|---|
-| How to add a permission, end to end | https://project-kessel.github.io/docs/building-with-kessel/how-to/design-permissions/ |
-| Schema model and symbols | https://project-kessel.github.io/docs/building-with-kessel/reference/schema/ |
-| Full DSL API reference | https://github.com/project-kessel/starlark-unified-schema/blob/main/schema/API.md |
-| Compiler behaviour, outputs, promotion | `ARCHITECTURE.md` in that repo |
+| What is this wrapper's exact parameter list? | `{unified_schema_path}/schema/API.md` — generated from source docstrings by `make docs`; always current with the clone. Fall back to [the same file on GitHub](https://github.com/project-kessel/starlark-unified-schema/blob/main/schema/API.md). |
+| How do I declare a permission, end to end? | https://project-kessel.github.io/docs/building-with-kessel/how-to/design-permissions/ |
+| What are the schema model and symbols? | https://project-kessel.github.io/docs/building-with-kessel/reference/schema/ |
+| How does `.star` compile and get promoted? | `ARCHITECTURE.md` in the repo |
+| What is the current release allowlist? | The `Makefile` in the repo — `SHIPPED_SCHEMA_FILES`, `KSL_RELEASE_FILES` |
+
+**What this section owns**, because it is not upstream's concern and nobody else writes it down:
+the eligibility rule below, the KSL→Starlark translation table, the three-step contingent pattern
+as this program applies it, and the gotchas.
 
 ### Eligibility — when to use Starlark instead of KSL + JSON Schema
 
 A service is **unified-schema eligible** when it onboards *permissions only* — it declares no
-resource type of its own in the Kessel authorization graph and reports nothing to inventory-api.
-In the Step 1 classification table, that means **every** asset type either:
-
-- matched `root-workspace` or `org-level` (no resource schema, no type definition), or
-- matched `native` / `native-ws-list` / `default-workspace` but has `inventory_migration_required = false`.
-
-Equivalently: the schema body would be entirely `@rbac.*` / `@hbi.*` extension calls with no
-`public type` block — the "extension-only schema" case in the **KSL PR review checklist** below.
+resource type of its own in the Kessel authorization graph, now or later. In the Step 1
+classification table, that means **every** asset type matched `root-workspace` or `org-level`.
+Those use the existing `rbac.workspace` type, so the schema body is entirely `@rbac.*` / `@hbi.*`
+extension calls with no `public type` block — the "extension-only schema" case in the
+**KSL PR review checklist** below.
 
 | Service shape | Schema source to generate | Artifacts |
 |---|---|---|
-| Permissions only (eligible) | **One `schema/{app}.star`** in starlark-unified-schema | KSIL `{app}.json`, generated |
+| Permissions only — no resource type, ever | **One `schema/{app}.star`** in starlark-unified-schema | KSIL `{app}.json`, generated |
 | Defines a resource type / reports to inventory | `.ksl` in rbac-config + JSON Schema in inventory-api | Hand-authored (see **KSL permissions schema format**) |
+| Defines a resource type but has deferred declaring it | **Ask** — default to the legacy pair | See the gated case in SKILL.md Step 1.5 |
+
+**`inventory_migration_required = false` does not make a service eligible.** A `native` /
+`native-ws-list` / `default-workspace` asset type still means the service **owns** a resource
+type; that flag says only that it has not started migrating it. Treating the two as equivalent
+routes resource-defining services onto the unified path, which is exactly what the next paragraph
+rules out. SKILL.md Step 1.5 keeps "owns a resource type" and "needs it declared now" as separate
+tests for this reason.
 
 **Why resource-defining services stay on the legacy path for now:** declaring a resource type in
 Starlark is supported (`resource()` — see the schema reference), but it also requires inventory-api
 to consume the generated JSON Schema for that type, and the delivery allowlist in the repo's
-Makefile currently ships only the `features` namespace. Generate the legacy pair for those
-services and flag in the README that `resource()` is the forward direction — the team should
-confirm the current delivery path with the Kessel team before hand-authoring.
+Makefile currently ships only the `features` namespace. These are business and delivery
+prerequisites, not DSL limitations — they gate the path until the Kessel team has them in place.
+Generate the legacy pair for those services and flag in the README that `resource()` is the
+forward direction — the team should confirm the current delivery path with the Kessel team before
+hand-authoring.
 
 A service on the Starlark path **still needs rbac-config changes** — just not a schema file:
 
@@ -362,87 +380,73 @@ A service on the Starlark path **still needs rbac-config changes** — just not 
 | `configs/{env}/roles/{app}.json` | rbac-config | Yes — unchanged |
 | `configs/{env}/schemas/migrated_apps.lst` | rbac-config | Yes — keyed on the v1 app name, independent of where the schema source lives |
 
-### File layout
+### What a permissions-only service adds
 
-```
-starlark-unified-schema/
-├── Makefile                          # SHIPPED_SCHEMA_FILES, KSL_RELEASE_FILES
-└── schema/
-    ├── kessel.star                   # core DSL — resource(), field(), types, cardinality
-    ├── API.md                        # generated DSL reference
-    ├── extensions/
-    │   ├── rbac.star                 # wrappers for the rbac KSL extensions
-    │   └── hbi.star                  # wrapper for hbi.expose_host_permission
-    ├── {app}.star                    # ← permissions-only services add ONE file here
-    └── {type}/                       # resource-defining services (legacy path for onboarding)
-        ├── common_representation.star
-        └── reporters/{reporter}/{type}.star
-```
+**One file: `schema/{app}.star`**, at the top level of `schema/`, mirroring the hand-authored
+`.ksl` it replaces. The file-level `reporter("{app}")` declaration must match the file name stem,
+so all of an app's references land in one output namespace: `content_sources.star` declares
+`reporter("content_sources")` and emits `content_sources.json`.
 
-One file per app at the top level, mirroring the hand-authored `.ksl` files it replaces. The
-**reporter** (first argument of every extension wrapper) must match the file name stem, so all of
-an app's references land in one output namespace: `content_sources.star` passes
-`"content_sources"` and emits `content_sources.json`.
+Everything else in the repo tree — `kessel.star`, `extensions/`, the per-type directories used by
+resource-defining services — is upstream's, and onboarding touches none of it.
 
 ### Minimal `{app}.star`
 
 ```python
 load("extensions/rbac.star", "add_v1_based_permission")
 
+reporter("content_sources")
+
 # App: content_sources - Resource: repositories
-add_v1_based_permission("content_sources", "content_sources", "repositories", "read", "content_sources_repository_view")
-add_v1_based_permission("content_sources", "content_sources", "repositories", "write", "content_sources_repository_edit")
+add_v1_based_permission("content_sources", "repositories", "read", "content_sources_repository_view")
+add_v1_based_permission("content_sources", "repositories", "write", "content_sources_repository_edit")
 ```
 
 Structural rules:
 
-- **No `version` or `namespace` header.** The namespace is the `reporter` argument on each call.
+- **No `version` or `namespace` header.** `reporter(name)` carries that. Declare it once, before
+  any extension call; it is file-scoped, does not carry across `load()`, and a second call in the
+  same file is an error.
+- **Do not pass the reporter positionally.** Each wrapper takes a keyword-only `reporter=`
+  override for the rare case that needs it; a permissions-only file uses the file-level default.
 - `load()` paths are relative to `schema/`. Load only the wrappers actually used.
-- Arguments are **positional strings**, not KSL's `name:'value'` form. Every parameter value must
-  be a string.
+- Domain arguments are **positional strings**, not KSL's `name:'value'` form.
 - This is Starlark, not Python — no `import`, no classes, no f-strings. Comments use `#`.
 - A file reached only via another file's `load()` contributes nothing. The app file must be passed
   to the interpreter directly, which is what adding it to `SHIPPED_SCHEMA_FILES` does.
 
-### Extension wrapper signatures
+**Signatures are not reproduced here** — see the table at the top of this section. The one
+structural fact worth stating, because it shapes the file rather than any single call: wrappers
+return an *accessor* used to wire a permission into a `resource()` declaration, so a
+permissions-only file calls them as bare statements and discards the return. `add_v1only_permission`
+returns nothing at all.
 
-Verbatim from `schema/extensions/rbac.star` and `schema/extensions/hbi.star`. **Every wrapper takes
-`reporter` as its first positional argument** — this is the main difference from the KSL form.
-
-| Wrapper | Signature | Returns |
-|---|---|---|
-| `add_v1_based_permission` | `(reporter, app, resource, verb, v2_perm)` | accessor for `v2_perm` via a workspace relation |
-| `add_unified_permission` | `(reporter, app, resource, verb)` | accessor for `{app}_{resource}_{verb}` |
-| `add_v1only_permission` | `(reporter, perm)` | nothing |
-| `add_contingent_permission` | `(reporter, first, second, contingent)` | accessor for `contingent` |
-| `expose_host_permission` (from `extensions/hbi.star`) | `(reporter, v2_perm, host_perm)` | accessor for `host_perm` via a host relation |
-
-The returned accessor is only needed when wiring the permission into a `resource()` declaration.
-Permissions-only files discard the return value, exactly as `add_v1_based_permission` calls do at
-the top of `schema/host/reporters/hbi/host.star`.
-
-Semantics are identical to the KSL extensions of the same names — these wrappers emit an extension
-*reference* that the rbac-config `ksl` transpiler binds at compile time. Consequently the
-interpreter **cannot** verify that the extension exists: a typo in a name or namespace surfaces
-later, in rbac-config's SpiceDB validation.
+These wrappers emit an extension *reference* that the rbac-config `ksl` transpiler binds at compile
+time. The interpreter therefore **cannot** verify that the extension exists: a typo in a name or
+namespace builds cleanly and surfaces later, in rbac-config's SpiceDB validation. A wrong *arity*
+does fail the build.
 
 ### KSL → Starlark translation
 
 | KSL | Starlark |
 |---|---|
-| `version 0.1` + `namespace content_sources` | nothing — file is `schema/content_sources.star`, reporter arg is `"content_sources"` |
+| `version 0.1` + `namespace content_sources` | `reporter("content_sources")`, in file `schema/content_sources.star` |
 | `import rbac` | `load("extensions/rbac.star", "add_v1_based_permission")` (name each wrapper used) |
 | `import hbi` | `load("extensions/hbi.star", "expose_host_permission")` |
-| `@rbac.add_v1_based_permission(app:'a', resource:'r', verb:'read', v2_perm:'p');` | `add_v1_based_permission("ns", "a", "r", "read", "p")` |
-| `@rbac.add_unified_permission(app:'a', resource:'r', verb:'read')` | `add_unified_permission("ns", "a", "r", "read")` |
-| `@rbac.add_v1only_permission(perm:'p');` | `add_v1only_permission("ns", "p")` |
-| `@rbac.add_contingent_permission(first:'f', second:'s', contingent:'c');` | `add_contingent_permission("ns", "f", "s", "c")` |
-| `@hbi.expose_host_permission(v2_perm:'p', host_perm:'h');` | `expose_host_permission("ns", "p", "h")` |
+| `@rbac.add_v1_based_permission(app:'a', resource:'r', verb:'read', v2_perm:'p');` | `add_v1_based_permission("a", "r", "read", "p")` |
+| `@rbac.add_unified_permission(app:'a', resource:'r', verb:'read')` | `add_unified_permission("a", "r", "read")` |
+| `@rbac.add_v1only_permission(perm:'p');` | `add_v1only_permission("p")` |
+| `@rbac.add_contingent_permission(first:'f', second:'s', contingent:'c');` | `add_contingent_permission("f", "s", "c")` |
+| `@hbi.expose_host_permission(v2_perm:'p', host_perm:'h');` | `expose_host_permission("p", "h")` |
 | `// comment` | `# comment` |
 
-Argument **order** is preserved in every case; only the `reporter` prefix is added and the
-`name:'value'` syntax drops to positional strings. All naming conventions are unchanged — see
-**V2 permission naming convention** above, which applies identically to both generations.
+The mapping is mechanical: the KSL namespace header becomes a `reporter()` declaration, and each
+`name:'value'` argument drops to a positional string **in the same order**. The reporter is not
+repeated per call. All naming conventions are unchanged — see **V2 permission naming convention**
+above, which applies identically to both generations.
+
+Confirm each parameter list against `API.md` before emitting; this table shows the *shape* of the
+translation, not a signature guarantee.
 
 ### Worked example — contingent + host-scoped (advisor shape)
 
@@ -452,67 +456,66 @@ The three-step host-scoped pattern, translated:
 load("extensions/rbac.star", "add_v1_based_permission", "add_contingent_permission")
 load("extensions/hbi.star", "expose_host_permission")
 
+reporter("advisor")
+
 # 1. workspace-level assignment
-add_v1_based_permission("advisor", "advisor", "recommendation_results", "read", "advisor_recommendation_results_view_assigned")
+add_v1_based_permission("advisor", "recommendation_results", "read", "advisor_recommendation_results_view_assigned")
 # 2. intersect with inventory_host_view
-add_contingent_permission("advisor", "inventory_host_view", "advisor_recommendation_results_view_assigned", "advisor_recommendation_results_view")
+add_contingent_permission("inventory_host_view", "advisor_recommendation_results_view_assigned", "advisor_recommendation_results_view")
 # 3. make it checkable on individual hosts
-expose_host_permission("advisor", "advisor_recommendation_results_view", "advisor_recommendation_results_view")
+expose_host_permission("advisor_recommendation_results_view", "advisor_recommendation_results_view")
 ```
 
-The `_assigned` suffix convention, the order of `add_contingent_permission`'s `first`/`second`
-arguments, and the choice of final permission for `Check` calls are all unchanged from the KSL
-form — see **`_assigned` suffix convention for contingent permissions** below.
+The `_assigned` suffix convention and the choice of final permission for `Check` calls are
+unchanged from the KSL form — see **`_assigned` suffix convention for contingent permissions**
+below. `add_contingent_permission` computes an intersection, so its `first`/`second` arguments are
+semantically interchangeable; keep the external permission first to match the existing `.ksl`
+files and keep review diffs comparable.
 
 ### Build, validate, and submit
 
-From a clone of `starlark-unified-schema`:
+The procedure and its `make` targets are documented upstream — follow
+[design-permissions](https://project-kessel.github.io/docs/building-with-kessel/how-to/design-permissions/)
+and the repo's `ARCHITECTURE.md`. Four things are worth repeating because a generated draft gets
+them wrong in ways the build does not catch:
 
-1. Add `schema/{app}.star`.
-2. Add `{app}.star` to **`SHIPPED_SCHEMA_FILES`** in the `Makefile` (paths are relative to
-   `schema/`). Without this the file is not compiled for release.
-3. Add `{app}.json` to **`KSL_RELEASE_FILES`** in the `Makefile`.
-4. Compile and check the output:
-
-   ```bash
-   make build-interpreter
-   make build-shipped-schema          # honours SHIPPED_SCHEMA_FILES; writes output/ksl, output/jsonschema
-   ls output/ksl/{app}.json           # expect exactly one KSIL file for the new namespace
-   ```
-
-   `make build-schema` instead does a full walk of `schema/` and reads output directories from
-   `.env` (requires the `dotenv` CLI). Either target doubles as the syntax check — a Starlark
-   error fails the build.
-
-5. Optional local dry run of the release tarballs: `make package-release`.
-6. Open a PR against `starlark-unified-schema` with the `.star` source and the Makefile change.
-   Merging to `main` publishes a dated GitHub release (`vYYYYMMDD.n`) containing `ksl.tar.gz`;
-   rbac-config consumes `{app}.json` from it into `configs/{env}/schemas/src/`.
-7. Open the separate rbac-config PR for `permissions/{app}.json`, `roles/{app}.json`, and
-   `migrated_apps.lst`.
-
-**Submit the schema change ahead of the dependent service code** — the permission must exist
-before the service checks it.
+1. **Both Makefile allowlists, not one.** `{app}.star` goes in `SHIPPED_SCHEMA_FILES` (paths
+   relative to `schema/`) and `{app}.json` in `KSL_RELEASE_FILES`. Miss the first and the file is
+   never compiled; miss the second and the KSIL is never shipped to rbac-config. Neither failure
+   produces an error.
+2. **Check for the output file, not the exit status.** A `.star` absent from
+   `SHIPPED_SCHEMA_FILES` contributes nothing while the build still exits 0 — confirm
+   `output/ksl/{app}.json` exists and is non-empty.
+3. **Do not hand-copy the generated KSIL into rbac-config.** Merging the starlark-unified-schema
+   PR publishes a dated release whose `ksl.tar.gz` rbac-config consumes into
+   `configs/{env}/schemas/src/`. Two PRs: the `.star` plus Makefile change upstream, and
+   `permissions/{app}.json` + `roles/{app}.json` + `migrated_apps.lst` in rbac-config.
+4. **Land the schema ahead of the service code that checks the permission.**
 
 Only Starlark source belongs in `starlark-unified-schema`. Generated artifacts are gitignored; do
 not commit `bin/`, `output/`, or any generated JSON.
 
 ### Unified-schema gotchas
 
-1. **Reporter must match the file name.** A mismatched reporter scatters an app's references
-   across output namespaces, producing a `{wrong_name}.json` nobody ships.
-2. **Identical calls are deduplicated** within a namespace — a repeated
-   `(namespace, name, params)` tuple is silently collapsed. The *same* call under two different
-   reporters is emitted in both, which is usually a bug in a permissions-only file.
+1. **`reporter()` must match the file name.** A mismatched reporter scatters an app's references
+   across output namespaces, producing a `{wrong_name}.json` nobody ships. `ls output/ksl/` to
+   catch it.
+2. **Identical calls are deduplicated** within a reporter — a repeated `(reporter, name, params)`
+   tuple is silently collapsed. The *same* call under two different reporters is emitted in both,
+   which is usually a bug in a permissions-only file.
 3. **The file must be in `SHIPPED_SCHEMA_FILES`.** A `.star` file that is never passed to the
    interpreter (or reached only via `load()`) contributes nothing to the output, and the build
    still succeeds — check for `output/ksl/{app}.json` rather than trusting exit status.
 4. **Extension names are unverified at compile time.** A typo compiles cleanly here and fails in
    rbac-config's SpiceDB validation. Cross-check names against `schema/extensions/rbac.star`.
-5. **Permission naming rules are unchanged.** Everything in **V2 permission naming convention**
+   Arity, unlike name, *is* checked by the build.
+5. **Never generate a call from memory.** Take the parameter list from `API.md` every time. This
+   is the failure the section header warns about: it costs one file read, and skipping it
+   produces a `.star` that does not build.
+6. **Permission naming rules are unchanged.** Everything in **V2 permission naming convention**
    and the **KSL PR review checklist** naming section still applies, including `app` matching the
    permissions JSON filename and `resource` matching its first-level key exactly.
-6. **Do not re-declare permissions owned by `rbac.ksl`** (`rbac_workspace_edit`, etc.) — the same
+7. **Do not re-declare permissions owned by `rbac.ksl`** (`rbac_workspace_edit`, etc.) — the same
    rule as KSL rule 2 below.
 
 ---
@@ -1185,6 +1188,22 @@ When defining roles.json entries, cover both:
 
 ## Changelog
 
+- 2026-12: Removed the extension wrapper signature table and replaced it with a pointer to
+  `schema/API.md` (generated upstream from source docstrings by `make docs`) and the public
+  design-permissions how-to. The table had gone stale — it described `reporter` as every
+  wrapper's first positional argument long after the DSL moved it to a file-level `reporter(name)`
+  declaration with a keyword-only `reporter=` override, so a `.star` generated from this file
+  failed to build with `accepts 4 positional arguments (5 given)`. Fixed the minimal example, the
+  KSL→Starlark translation table, and the advisor worked example to the current form, and verified
+  both examples compile with the real interpreter. Also trimmed the repo file-layout tree and the
+  build/submit procedure to the few facts a generated draft gets wrong, deferring the rest to
+  upstream docs — the section now states what it owns (eligibility, translation, contingent
+  pattern, gotchas) and what it must look up.
+- 2026-12: Corrected the unified-schema eligibility rule, which contradicted the gating paragraph
+  immediately below it: the list named `inventory_migration_required = false` as making a service
+  eligible, while the next paragraph ruled resource-defining services off the path entirely.
+  Eligibility is now "no resource type, ever" — every asset type `root-workspace` or `org-level`
+  — with the deferred-declaration case routed to the gated ask in SKILL.md Step 1.5.
 - 2026-11: Added the **Unified schema (Starlark)** section — eligibility rule for permissions-only services, `schema/{app}.star` layout, verbatim extension wrapper signatures from `starlark-unified-schema`, a KSL→Starlark translation table, worked contingent/host-scoped example, build-and-submit steps (`SHIPPED_SCHEMA_FILES` / `KSL_RELEASE_FILES`), and unified-schema gotchas. Scoped the inventory-api and KSL sections to resource-defining services.
 - 2026-09: Added structural constraints for relations (single parent, upward direction, unidirectional default, workspace as authorization entry point) and access modeling patterns (different role/same scope, same role/different scope, cross-cutting access) — sourced from starlark-unified-schema schema-design-guide.md.
 - 2026-08: Added workspace/tenancy concepts section; expanded resource schema section with reporter casing duality, workspace_id mechanism explanation, gRPC metadata fields, data reporting discipline rule, additional JSON Schema types (number, pattern, description), and validation error format — sourced from Kessel resource schema docs (add-resource-type, resources-representations, schema, tenancy).

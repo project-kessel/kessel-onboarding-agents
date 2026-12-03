@@ -54,7 +54,7 @@ Paths to all generated files under the output directory.
 
 Permissions-only services (unified schema source):
 - `starlark-unified-schema/schema/{namespace}.star`
-- `starlark-unified-schema/Makefile.patch` — the `SHIPPED_SCHEMA_FILES` / `KSL_RELEASE_FILES` entries the PR needs
+- `starlark-unified-schema/Makefile.patch` — an applicable diff adding the `SHIPPED_SCHEMA_FILES` / `KSL_RELEASE_FILES` entries the PR needs, generated from the resolved clone's `Makefile` (falls back to `makefile-changes.md`, a manual note, when no clone resolved)
 - `rbac-config/permissions/{app}.json`
 - `rbac-config/roles/{app}.json`
 - `README.md` with next steps and validation commands

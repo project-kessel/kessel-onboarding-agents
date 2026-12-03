@@ -41,8 +41,8 @@ Does **not** create PRs, Jira issues, or any external resources. All output is l
 |-------|----------|--------|
 | ServiceProfile JSON path | yes | Interview output or `--profile` flag |
 | `codebase_ref` | **yes** | From profile `interview.codebase_ref` or `--codebase_ref` flag |
-| `rbac_config_path` | no | Local path to rbac-config repo root. Used by Step 8.5 for permissions/roles structural validation, and for the KSL syntax check on the legacy path. If omitted, checks `~/dev/rbac-config` and `../rbac-config`. |
-| `unified_schema_path` | no | Local path or git URL to the `starlark-unified-schema` repo root. Used on the unified path for the existing-namespace check (Step 0), extension signature cross-check (Step 5A), and the interpreter build (Step 8.5). If omitted, checks `~/dev/starlark-unified-schema` and `../starlark-unified-schema`; if still not found, generate the `.star` anyway and report the build check as unvalidated. |
+| `rbac_config_path` | no | Local path to rbac-config repo root. Used by Step 8.5 for permissions/roles structural validation and the end-to-end KSL compile, and for the existing-namespace check (Step 0). Auto-discovered when omitted — see **Locating the companion repos**. |
+| `unified_schema_path` | no | Local path or git URL to the `starlark-unified-schema` repo root. Used on the unified path for the existing-namespace check (Step 0), extension signature cross-check (Step 5A), and the interpreter build (Step 8.5). Auto-discovered when omitted — see **Locating the companion repos**. |
 | `output_dir` | no | Default `./artifacts/schemas/{slug}/` |
 | `test_mode` | no | When `true`, activates the Kessel blindfold and routes output to `{artifacts_dir}/test/{slug}/schemas/` |
 
@@ -92,6 +92,31 @@ Every service onboarding will already be using the RBAC v1 service — read all 
 ## Configuration
 
 Read `~/.config/kessel-onboarding/config.json` for `artifacts_dir`. If missing, direct the user to [docs/configuration.md](../../docs/configuration.md).
+
+`rbac_config_path` and `unified_schema_path` may also be set in that config file. A configured
+value wins over auto-discovery.
+
+## Locating the companion repos
+
+`rbac-config` and `starlark-unified-schema` drive most of Step 8.5. When a path is not supplied
+and not in config, search for it — do not fall through to "unvalidated" after two guesses. A
+checkout that exists but goes unfound silently downgrades every validation that depends on it,
+which is worse than not having one: the output looks equally finished either way.
+
+Search, in order, stopping at the first hit that contains the expected marker file
+(`schemas/permissions.schema` for rbac-config; `schema/kessel.star` for starlark-unified-schema):
+
+1. The configured value, then the CLI flag.
+2. Siblings of the service codebase and of this plugin's repo: `../{repo}`, `../../{repo}`.
+3. Common checkout roots: `~/dev/{repo}`, `~/src/{repo}`, `~/git/{repo}`, `~/Projects/{repo}`,
+   `~/Projects/*/{repo}`, `~/go/src/github.com/project-kessel/{repo}`.
+4. A bounded filesystem search when the above miss — e.g.
+   `find ~ -maxdepth 4 -type d -name {repo} -not -path '*/.*' 2>/dev/null`.
+
+**If still not found, ask before proceeding:** "I could not find a local `{repo}` clone, so
+{named checks} will be skipped. Path to one, or continue without those checks?" Report the
+resolved paths in the Step 0 tool preflight so the user can correct a wrong guess early. Only
+after the user declines should a check be reported as ⏭️ Unvalidated.
 
 ## Execution
 
@@ -177,22 +202,63 @@ Asset types matched to `root-workspace` or `org-level` do not get inventory-api 
 
 Asset types matched to `native`, `native-ws-list`, or `default-workspace` but with `inventory_migration_required = false` also skip resource schema and KSL type generation — flag this as a follow-up for when the team is ready to report to inventory.
 
+**Record this as deferral, not absence.** An asset type in this state still means the service
+**owns a resource type**; it has only postponed declaring it. Annotate it
+`owns_resource_type = true, declaration_deferred = true` and carry that into Step 1.5, which
+treats "owns a resource type" and "needs it declared now" as two separate tests. Do not let the
+"No" in the `Needs KSL public type definition?` column stand in for "this service has no
+resource type" — that conflation routes resource-defining services onto the unified path.
+
 ### Step 1.5 — Choose the schema source: unified Starlark or legacy KSL
 
 Decide once, for the whole service, which schema generation to target. Read the
 [Unified schema (Starlark)](reference.md#unified-schema-starlark--default-for-permissions-only-services)
 section of reference.md before applying this rule.
 
-**The service is unified-schema eligible when the Step 1 table assigned "No" to the
-`Needs KSL public type definition?` column for every asset type** — i.e. the service onboards
-permissions only and declares no resource type of its own. In practice this means every asset
-type is `root-workspace` / `org-level`, or is `native` / `native-ws-list` / `default-workspace`
-with `inventory_migration_required = false`.
+Apply **two independent tests**. Do not collapse them — the Step 1 table's
+`Needs KSL public type definition?` column answers only the second one.
+
+**Test 1 — does the service own a resource type?** Yes if **any** asset type matched `native`,
+`native-ws-list`, or `default-workspace`, *regardless of `inventory_migration_required`*. No only
+when every asset type matched `root-workspace` or `org-level` — those use the existing
+`rbac.workspace` type and the service declares nothing of its own, ever.
+
+**Test 2 — does that type need declaring now?** Yes when `inventory_migration_required = true`
+for any such asset type.
+
+| Owns a resource type? | Declaration needed now? | Verdict |
+|---|---|---|
+| **No** | — | **Unified — default to this.** Genuinely permissions-only. |
+| **Yes** | **Yes** | **Legacy.** Not eligible. |
+| **Yes** | No — deferred | **Gated — ask the EM** (see below). Default to legacy. |
 
 | Verdict | Generate | Skip |
 |---|---|---|
-| **Eligible — default to this** | `{app}.star` (Step 5A), `permissions.json` (Step 6), `roles.json` (Step 7) | Step 4 (inventory-api resource schemas), Step 5B (KSL) |
-| **Not eligible** | inventory-api resource schemas (Step 4), `{namespace}.ksl` (Step 5B), `permissions.json`, `roles.json` | Step 5A |
+| **Unified** | `{app}.star` (Step 5A), `permissions.json` (Step 6), `roles.json` (Step 7) | Step 4 (inventory-api resource schemas), Step 5B (KSL) |
+| **Legacy** | inventory-api resource schemas (Step 4), `{namespace}.ksl` (Step 5B), `permissions.json`, `roles.json` | Step 5A |
+
+**Why a resource-defining service does not simply default to unified.** Declaring a resource type
+in Starlark is supported (`resource()`), but delivering one is not yet routine: inventory-api must
+consume the generated JSON Schema for that type, and the repo's `KSL_RELEASE_FILES` allowlist
+currently ships only the `features` namespace. Those are business and delivery prerequisites, not
+a limitation of the DSL. Until they are in place, a service that owns a resource type belongs on
+the legacy path even when its permissions alone would compile cleanly as Starlark.
+
+**The gated case — resource type owned but declaration deferred.** The `{app}.star` would be valid
+today, because it carries only permissions. The cost is deferred, not avoided: when the team does
+switch inventory reporting on, the namespace needs a `resource()` declaration, and at that point
+it hits the delivery prerequisites above. Ask:
+
+> "`{service}` owns the `{asset_type}` resource type but has deferred inventory migration, so
+> nothing needs declaring yet. A unified Starlark file would work today. But when you switch
+> reporting on, `{asset_type}` needs a `resource()` declaration — and that path needs
+> inventory-api to consume the generated JSON Schema plus a change to the release allowlist,
+> neither of which is in place yet. The legacy pair keeps you on the supported delivery path.
+> Which do you want?"
+
+Also state the immediate consequence if the EM chooses unified: any `ReportResource` /
+`DeleteResource` call already present in the service code stays non-functional, because the type
+is registered nowhere. Record the EM's choice and the reason.
 
 Overrides, in precedence order:
 
@@ -206,14 +272,20 @@ Overrides, in precedence order:
    declarations must come along, and the `.ksl` is removed in the same change." Default to adding
    to the existing `.ksl` unless the EM opts into the migration; a partial move produces two
    sources for one namespace.
-3. **Not eligible** → legacy path. Record in the README that `resource()` in the unified schema is
-   the forward direction for resource-defining services, and the team should confirm the current
-   delivery path with the Kessel team before hand-authoring the next change.
+3. **Legacy verdict** → legacy path. Record in the README that `resource()` in the unified schema
+   is the forward direction for resource-defining services, and the team should confirm the
+   current delivery path with the Kessel team before hand-authoring the next change.
 
-State the verdict and the reason to the EM before continuing — one line, not a question:
+**Unified** and **Legacy** verdicts are stated, not asked — one line to the EM before continuing:
 
-> Schema source: **unified Starlark** (`schema/task_manager.star`) — no asset type needs a
-> resource type definition, so this service onboards permissions only.
+> Schema source: **unified Starlark** (`schema/notifications.star`) — every asset type is
+> `root-workspace` or `org-level`, so this service declares no resource type of its own.
+
+> Schema source: **legacy pair** (`inventory-api/host/` + `hbi.ksl`) — `host` is a service-owned
+> resource type with inventory migration required.
+
+The **gated** verdict is the only one that asks. Having asked, state the resulting verdict the
+same way, naming the EM's choice as the reason.
 
 Record the verdict as `schema_source` (`unified` or `ksl`); Steps 4–9, the README, and
 `migrate-context.md` all branch on it.
@@ -262,7 +334,7 @@ Either way it is distinct from `app`, which must match the rbac-config permissio
 
 **Default:** If the EM confirms the same service owns all namespaces and does not specify, generate a single schema file using the primary namespace and consolidate secondary namespace declarations at the top of that file with a comment. Do not generate separate schema files for secondary namespaces unless the EM explicitly requests it or the namespaces are owned by different deployable services.
 
-On the unified path the same consolidation applies, and it is purely about the `app` argument — one `{primary_namespace}.star` file, every call passing `"{primary_namespace}"` as the reporter, with the secondary app's calls differing only in their `app` value (e.g. `add_v1_based_permission("hbi", "staleness", "staleness", "read", "staleness_staleness_view")`). Do **not** vary the reporter per app; that splits one service's output across two KSIL files.
+On the unified path the same consolidation applies, and it is purely about the `app` argument — one `{primary_namespace}.star` file with a single `reporter("{primary_namespace}")` declaration, and the secondary app's calls differing only in their `app` value (e.g. in `hbi.star`: `add_v1_based_permission("staleness", "staleness", "read", "staleness_staleness_view")` alongside the `inventory` calls). Do **not** override `reporter=` per app; that splits one service's output across two KSIL files.
 
 **Step 3b — V2 permission name mapping**
 
@@ -367,7 +439,22 @@ JSON Schema draft-07 from Step 2 reporter-specific fields. For nullable fields, 
 
 Generate `{output_dir}/starlark-unified-schema/schema/{namespace}.star`. Skip Step 5B.
 
-Read [reference.md](reference.md#unified-schema-starlark--default-for-permissions-only-services) for the full format, the verbatim wrapper signatures, and the KSL→Starlark translation table. Summary of what to emit:
+**Read the current wrapper signatures first — this step has no signature table of its own, by
+design.** The wrappers live in the `starlark-unified-schema` repo and change there. A copy of
+their signatures in this file is a copy that goes stale without anything failing until a
+generated `.star` does not build. Resolve them, in this order:
+
+1. `{unified_schema_path}/schema/API.md` — generated from the source docstrings by `make docs`.
+   Authoritative and always current with the clone.
+2. https://github.com/project-kessel/starlark-unified-schema/blob/main/schema/API.md — same file,
+   when no local clone resolved.
+3. https://project-kessel.github.io/docs/building-with-kessel/how-to/design-permissions/ — the
+   how-to, with worked declarations for each wrapper.
+
+If none is reachable, **say so and stop** rather than generating from memory; a wrong arity
+compiles in review but fails the build. Read [reference.md](reference.md#unified-schema-starlark--default-for-permissions-only-services)
+for the KSL→Starlark translation table and the gotchas — the migration mapping this skill owns,
+as distinct from the DSL itself.
 
 **Structure:**
 
@@ -375,41 +462,107 @@ Read [reference.md](reference.md#unified-schema-starlark--default-for-permission
 load("extensions/rbac.star", {only the wrappers actually used, each as a quoted name})
 {load("extensions/hbi.star", "expose_host_permission")  — only when exposing host permissions}
 
+reporter("{namespace}")
+
 {extension calls, grouped by comment block: # App: {app} - Resource: {resource}}
 ```
 
-No `version` line, no `namespace` line — the namespace is the `reporter` argument on each call.
+No `version` line and no `namespace` line — `reporter("{namespace}")` carries that, declared once
+near the top, before any extension call.
 
-**Extension selection** — same decision as the legacy path, different call syntax. Every wrapper takes `reporter` first:
+**Extension selection** — same decision as the legacy path, different call syntax:
 
-| Situation | Call |
+| Situation | Wrapper |
 |---|---|
-| Standard v1→v2 migration (most common) | `add_v1_based_permission("{namespace}", "{app}", "{resource}", "{verb}", "{v2_perm}")` |
-| Permission that is v1-only and being deprecated | `add_v1only_permission("{namespace}", "{v2_perm}")` |
-| Permission where v1 and v2 names are identical | `add_unified_permission("{namespace}", "{app}", "{resource}", "{verb}")` |
-| Permission contingent on another service's permission | `add_contingent_permission("{namespace}", "{external_perm}", "{own_assigned_perm}", "{final_perm}")` |
-| Host-scoped permission | `expose_host_permission("{namespace}", "{final_perm}", "{host_perm}")` |
+| Standard v1→v2 migration (most common) | `add_v1_based_permission` |
+| Permission that is v1-only and being deprecated | `add_v1only_permission` |
+| Permission where v1 and v2 names are identical | `add_unified_permission` |
+| Permission contingent on another service's permission | `add_contingent_permission` |
+| Host-scoped permission (from `extensions/hbi.star`) | `expose_host_permission` |
+
+Take each one's parameter list from API.md.
 
 **Generation rules — read before writing any calls:**
 
-1. **Reporter must equal the file name stem** on every call, including calls for a secondary app namespace (Step 3a). A reporter that does not match the file name emits references into a KSIL file nobody ships.
-2. **All arguments are positional string literals.** Not KSL's `app:'x'` keyword form, and not Starlark keyword arguments — the wrappers are documented and called positionally. Every parameter value must be a string.
-3. **Do not declare permissions owned by `rbac.ksl`** (`rbac_workspace_edit`, `rbac_workspace_create`, `rbac_workspace_delete`, `rbac_workspace_move`). Same rule as the legacy path: they belong in `permissions.json` and `roles.json` only.
-4. **Do not emit a `resource()` declaration.** If the Step 1 table called for a `public type`, the service is not eligible for this path — go back to Step 1.5.
-5. **Discard return values.** The accessor a wrapper returns is only needed to wire a permission into a `resource()`. Assigning it to an unused variable is noise; call the wrapper as a statement.
-6. **Do not repeat an identical call.** The interpreter deduplicates identical `(namespace, name, params)` tuples silently, so a duplicate is invisible at build time but still wrong in review.
-7. **Starlark, not Python** — comments use `#`, no `import`, no f-strings, no classes.
+1. **Declare `reporter("{namespace}")` once per file**, and make `{namespace}` equal the file name stem. A reporter that does not match the file name emits references into a KSIL file nobody ships. The default is file-scoped: it does not carry across `load()`, and a second `reporter()` call in the same file is an error.
+2. **Do not pass the reporter as a positional argument.** Every wrapper accepts a keyword-only `reporter=` override, but a permissions-only file should use the file-level default rather than repeating it per call — including calls for a secondary app namespace (Step 3a), which differ only in their `app` value.
+3. **Domain arguments are positional string literals.** Not KSL's `app:'x'` keyword form. Every parameter value must be a string.
+4. **Do not declare permissions owned by `rbac.ksl`** (`rbac_workspace_edit`, `rbac_workspace_create`, `rbac_workspace_delete`, `rbac_workspace_move`). Same rule as the legacy path: they belong in `permissions.json` and `roles.json` only.
+5. **Do not emit a `resource()` declaration.** If the Step 1 table called for a `public type`, the service is not eligible for this path — go back to Step 1.5.
+6. **Discard return values.** The accessor a wrapper returns is only needed to wire a permission into a `resource()`. Assigning it to an unused variable is noise; call the wrapper as a statement.
+7. **Do not repeat an identical call.** The interpreter deduplicates identical `(reporter, name, params)` tuples silently, so a duplicate is invisible at build time but still wrong in review.
+8. **Starlark, not Python** — comments use `#`, no `import`, no f-strings, no classes.
 
-**Cross-check the signatures before writing.** If `unified_schema_path` resolved, read `{unified_schema_path}/schema/extensions/rbac.star` and `extensions/hbi.star` and confirm each wrapper's parameter list matches what you are about to emit. The interpreter cannot verify that a KSL extension exists — a wrong name or arity compiles here and fails downstream in rbac-config's SpiceDB validation. If the path did not resolve, emit the calls per reference.md and flag in Step 9 that signatures were not cross-checked against the repo.
+**Arity is checked at build time; extension existence is not.** The Step 8.5 compile check catches
+a wrong parameter list. It cannot catch a misspelled extension *name* or namespace — those emit a
+reference that only fails later, in rbac-config's SpiceDB validation. Cross-check names against
+`{unified_schema_path}/schema/extensions/rbac.star` when a clone resolved, and flag in Step 9 when
+it did not.
 
-**Also generate `{output_dir}/starlark-unified-schema/Makefile.patch`** — a short plaintext note (not a real patch to apply blindly) listing the two Makefile edits the PR needs:
+**Also generate the Makefile change the PR needs.** Two edits, both required: `{namespace}.star`
+goes in `SHIPPED_SCHEMA_FILES` (paths relative to `schema/`, so a permissions-only file is just
+the file name) and `{namespace}.json` — the **output** KSIL, named by the `reporter("{namespace}")`
+declaration — in `KSL_RELEASE_FILES`. Without the first the file is never compiled for release;
+without the second the KSIL is never shipped to rbac-config.
+
+**When `unified_schema_path` resolved — write a real patch**,
+`{output_dir}/starlark-unified-schema/Makefile.patch`, produced by diffing an edited copy of that
+clone's `Makefile`. **Never hand-write the diff**: `SHIPPED_SCHEMA_FILES` gains an entry whenever
+another service onboards, so context lines and line numbers are only correct for the commit they
+were taken from. Generate it mechanically:
+
+```bash
+rm -rf /tmp/makefile-patch && mkdir -p /tmp/makefile-patch/a /tmp/makefile-patch/b
+cp {unified_schema_path}/Makefile /tmp/makefile-patch/a/Makefile
+cp {unified_schema_path}/Makefile /tmp/makefile-patch/b/Makefile
+# Edit /tmp/makefile-patch/b/Makefile only — two changes:
+#   1. SHIPPED_SCHEMA_FILES: add a trailing ` \` to the current last entry, then a new
+#      tab-indented line `{namespace}.star` (tab, not spaces — it is a make continuation).
+#   2. KSL_RELEASE_FILES: append ` {namespace}.json` to the existing space-separated value.
+cd /tmp/makefile-patch && diff -u a/Makefile b/Makefile > {output_dir}/starlark-unified-schema/Makefile.patch
+```
+
+`a/` and `b/` are deliberate — they make the patch apply with `git apply` or `patch -p1` from the
+repo root. Prepend a short comment header to the file (leading `#` lines are skipped by both
+tools) recording what it was generated against and what to do if it stops applying:
 
 ```
-Add to SHIPPED_SCHEMA_FILES:   {namespace}.star
-Add to KSL_RELEASE_FILES:      {namespace}.json
+# starlark-unified-schema: add {namespace} to the release allowlists
+# Generated {ISO date} against {unified_schema_path} @ {git rev-parse --short HEAD}
+# Apply from the repo root:  git apply Makefile.patch
+#
+# If it no longer applies, another service has onboarded since. Make the two edits by hand:
+#   SHIPPED_SCHEMA_FILES  += {namespace}.star     (path relative to schema/)
+#   KSL_RELEASE_FILES     += {namespace}.json     (output KSIL, not source)
 ```
 
-Without both, the file is never compiled for release and the KSIL is never shipped to rbac-config.
+Confirm the patch applies before shipping it — see the Makefile patch check in Step 8.5.
+
+**When no clone resolved**, write `{output_dir}/starlark-unified-schema/makefile-changes.md`
+instead, and say in it why there is no patch. Do not fake one: a diff whose context lines were
+invented will not apply, and the `.patch` extension invites someone to pipe it to `patch` and
+trust the result.
+
+```markdown
+# Makefile changes — starlark-unified-schema
+
+No patch could be generated — no local starlark-unified-schema clone was available, and the
+`SHIPPED_SCHEMA_FILES` context lines differ per commit. Apply both edits by hand.
+
+## 1. `SHIPPED_SCHEMA_FILES` — add `{namespace}.star`
+
+Paths are relative to `schema/`. Keep the trailing backslash on the line above.
+
+## 2. `KSL_RELEASE_FILES` — add `{namespace}.json`
+
+This names the **output** KSIL, not the source. The name comes from the
+`reporter("{namespace}")` declaration inside `{namespace}.star`.
+
+## Verify
+
+    make build-interpreter && make build-shipped-schema
+    ls -l output/ksl/{namespace}.json    # must exist and be non-empty
+```
 
 ### Step 5B — Generate KSL permissions schema (when `schema_source = ksl`)
 
@@ -526,7 +679,7 @@ Write `{output_dir}/README.md` with:
    **Unified path:**
    - Review and adjust all generated files
    - Copy `{namespace}.star` to `starlark-unified-schema/schema/`
-   - Apply the two edits in `Makefile.patch`: add `{namespace}.star` to `SHIPPED_SCHEMA_FILES` and `{namespace}.json` to `KSL_RELEASE_FILES`
+   - Apply the Makefile change: `git apply Makefile.patch` from the repo root — or, if no patch was generated, make the two edits described in `makefile-changes.md` by hand (add `{namespace}.star` to `SHIPPED_SCHEMA_FILES` and `{namespace}.json` to `KSL_RELEASE_FILES`)
    - Build and confirm the output: `make build-interpreter && make build-shipped-schema`, then check `output/ksl/{namespace}.json` exists and contains the expected extension references
    - For permissions/roles JSON: copy to `rbac-config/configs/stage/permissions/` and `rbac-config/configs/stage/roles/`, validate against JSON schemas in `rbac-config/schemas/`
    - Add app name(s) to `rbac-config/configs/stage/schemas/migrated_apps.lst`
@@ -681,7 +834,59 @@ Invoking `./bin/interpreter` with the file list directly is equivalent to `make 
 
 **The `test -s` is not optional.** A `.star` file that compiles but emits nothing (e.g. every call deduplicated away, or a reporter that does not match the file name) still exits 0. Confirm `output/ksl/{namespace}.json` exists, is non-empty, and lists one `extension_references` entry per permission you declared. If the reporter was wrong, the references land in a differently-named file — `ls output/ksl/` to catch that.
 
-This check cannot verify that the referenced KSL extensions exist; that happens in rbac-config's SpiceDB validation. Note that limitation alongside the result.
+This check cannot verify that the referenced KSL extensions exist. Run the next check to cover that.
+
+**Makefile patch check** — unified path, when a `Makefile.patch` was generated in Step 5A:
+
+```bash
+cd {unified_schema_path}
+git apply --check {output_dir}/starlark-unified-schema/Makefile.patch && echo OK
+```
+
+`--check` writes nothing, so it is safe to run against the real clone. A failure means the patch
+was hand-written or the clone moved between generation and validation — regenerate it from the
+current `Makefile` rather than editing the diff. Report the status in Step 9; if no patch was
+generated (no clone), report the artifact as `makefile-changes.md`, manual.
+
+**End-to-end KSL compile** — unified path, when `rbac_config_path` also resolved (requires the
+`ksl` and `generate-v1-only-permissions` binaries; `make init` in rbac-config installs both):
+
+```bash
+# Scratch copy — never modify the real rbac-config
+cp -r {rbac_config_path} /tmp/rbac-config-check
+cd /tmp/rbac-config-check
+
+# Stage the generated artifacts exactly as a schema release would
+cp /tmp/unified-schema-check/output/ksl/{namespace}.json configs/stage/schemas/src/
+cp {output_dir}/rbac-config/permissions/{app}.json configs/stage/permissions/
+cp {output_dir}/rbac-config/roles/{app}.json        configs/stage/roles/
+echo "{app}" >> configs/stage/schemas/migrated_apps.lst
+
+$(go env GOPATH)/bin/generate-v1-only-permissions \
+  -ksl configs/stage/schemas -rbac-permissions-json configs/stage/permissions
+mkdir -p _private/test-schema
+$(go env GOPATH)/bin/ksl -o _private/test-schema/stage-schema.zed \
+  configs/stage/schemas/src/*.ksl configs/stage/schemas/src/*.json
+
+grep -oE '{namespace}_[a-z_]+' _private/test-schema/stage-schema.zed | sort -u
+```
+
+**This is the only check that verifies extension names.** The Starlark interpreter emits
+extension *references* without resolving them, so a misspelled name or namespace compiles there
+and surfaces only here, when the `ksl` transpiler binds them against the real `rbac.ksl` /
+`hbi.ksl`. Confirm a non-zero exit is treated as a failure **and** that every declared v2
+permission appears in the grep output — a reference that binds to nothing can still exit 0.
+
+Also run the repo's own PR checks with the files in place, since they consider all services
+together (role-name uniqueness is cross-file and cannot be checked on the generated file alone):
+
+```bash
+make validate-roles invariants test
+```
+
+Note for the generated README: rbac-config enforces `no-ai-coauthor`, `no-emojis`, and
+`no-double-dash` invariants on its own commits — the PR opened there must not carry the
+`Assisted-by:` trailer this program uses elsewhere.
 
 **KSL syntax check** — legacy path only (requires `ksl` binary + `rbac_config_path`):
 ```bash
@@ -707,7 +912,7 @@ Show the EM/tech lead:
 
 1. The schema source verdict from Step 1.5 (`unified` or `ksl`) with its one-line reason, then the full content of the generated `{namespace}.star` or `{namespace}.ksl`
 2. Summary table of resource schemas generated — on the unified path, state "none — permissions-only service" instead
-3. Permissions and roles overview; on the unified path, also show the two `Makefile.patch` lines, since the PR is incomplete without them
+3. Permissions and roles overview; on the unified path, also name the two Makefile allowlist entries and whether they ship as an applicable `Makefile.patch` or a manual `makefile-changes.md` note, since the PR is incomplete without them
 4. **Validation results** — one line per artifact type with its status from Step 8.5; if any check failed, show the error output before anything else
 5. Any flags or warnings (e.g. "write verb was not split — confirm whether delete/move are separate operations")
 6. **Unresolved decisions tracker (UX: "unresolved decisions invisible" feedback):** Always show a dedicated section after the output summary:
@@ -771,7 +976,7 @@ generated `{namespace}.ksl`, whichever was produced}
 |--------|------|------|
 | | **unified** | **ksl** |
 | Unified Starlark schema | `{output_dir}/starlark-unified-schema/schema/{namespace}.star` | — |
-| Makefile edits note | `{output_dir}/starlark-unified-schema/Makefile.patch` | — |
+| Makefile allowlist change | `{output_dir}/starlark-unified-schema/Makefile.patch` — or `makefile-changes.md` when no clone resolved | — |
 | Resource schemas | — | `{output_dir}/inventory-api/{asset_type}/` (one per asset type) |
 | KSL schema | — | `{output_dir}/rbac-config/schemas/src/{namespace}.ksl` |
 | Permissions JSON | `{output_dir}/rbac-config/permissions/{app}.json` (one per v1 app) | same |
@@ -806,6 +1011,40 @@ When `codebase_ref` is available, look for these to draft Step 2–3 answers:
 
 ## Changelog
 
+- 2026-12: Companion-repo discovery and an end-to-end validation. A live run reported
+  permissions/roles validation as unvalidated while an `rbac-config` clone sat two directories
+  outside the two paths the skill checked, silently downgrading output that looked equally
+  finished either way; discovery is now a documented search with an explicit ask before
+  degrading, and both paths can be set in config. Added an end-to-end KSL compile to Step 8.5 for
+  the unified path — staging the generated KSIL into a scratch rbac-config and compiling the full
+  stage schema set is the only check that resolves extension *names*, which the Starlark
+  interpreter emits unverified. Also runs rbac-config's own `validate-roles` / `invariants` /
+  `test`, since role-name uniqueness is cross-file, and notes that repo's `no-ai-coauthor` and
+  `no-emojis` invariants.
+- 2026-12: Step 5A no longer carries its own wrapper signature table. The copy in `reference.md`
+  had gone stale (reporter as first positional argument, rather than the file-level
+  `reporter(name)` declaration the DSL actually uses), and a `.star` generated from it fails to
+  build. Step 5A now resolves signatures at generation time from `schema/API.md` in the
+  starlark-unified-schema clone, the same file on GitHub, or the public design-permissions
+  how-to — and stops rather than generating from memory if none is reachable. Generation rules
+  and the Step 3a multi-namespace example updated to the `reporter()` form.
+- 2026-12: Fixed Step 1.5 routing resource-defining services onto the unified path. Eligibility
+  was defined as "the Step 1 table said *No* to `Needs KSL public type definition?` for every
+  asset type", but Step 1 returns `No` both for a service that owns no resource type and for one
+  that owns a type and has merely deferred declaring it (`inventory_migration_required = false`),
+  so the two were indistinguishable. Step 1.5 now applies two separate tests — *owns a resource
+  type?* and *needs it declared now?* — yielding three verdicts (unified / legacy / gated-ask).
+  The delivery prerequisites that gate `resource()` in Starlark moved from `reference.md` into
+  Step 1.5 where the verdict is made; `reference.md`'s eligibility list, which contradicted its
+  own gating paragraph ten lines below, was corrected to match.
+- 2026-12: The Makefile allowlist change ships as a real `Makefile.patch` again, generated
+  mechanically — Step 5A copies the resolved clone's `Makefile`, applies the two edits to the
+  copy, and `diff -u`s it with `a/`/`b/` prefixes so `git apply` works from the repo root; a
+  header comment records the base commit and the hand-edit fallback. The earlier objection
+  (context lines differ per clone, so a diff cannot apply cleanly) only holds for a hand-written
+  diff — one cut from the clone in hand applies to that clone, and Step 8.5 now proves it with
+  `git apply --check` before the patch is handed over. The prose `makefile-changes.md` is kept
+  as the no-clone fallback, where context lines genuinely cannot be known.
 - 2026-11: Default to the unified Starlark schema for permissions-only services. New Step 1.5 decides `schema_source` (`unified` vs `ksl`) from the Step 1 classification: a service that needs no `public type` for any asset type now gets a single `schema/{namespace}.star` for starlark-unified-schema instead of a hand-authored `.ksl` plus inventory-api JSON Schema. Added Step 5A (Starlark generation rules and extension call syntax), split the old Step 5 into 5A/5B, gated Step 4 and the inventory-api validation on the legacy path, added a Starlark compile check to Step 8.5, added `unified_schema_path` input, extended the Step 0 existing-namespace check to cover both repos, and branched the README next-steps and testing links. Format details live in `reference.md`.
 - 2026-09: Test-day user feedback: Step 9 now shows an unresolved schema decisions tracker after the output summary — surfaces all TBD/unknown/deferred items (unconfirmed v2 names, deferred reporter fields, unknown permissions, unconfirmed platform_default) with one-line impact descriptions so the team knows what to fix before opening PRs.
 - 2026-09: Test-day gap fixes: KSL generation now checks for existing namespace in rbac-config and generates only additive content; README must list any asset_types[] entries omitted from generated schemas with explicit rationale; types inferred from codebase but absent from asset_types[] require EM confirmation before schemas are generated; Step 7 checks for existing deployed roles file before scaffolding; Step 2 Q&A explicitly distinguishes reporter payload from domain model, with guidance to check ReportResource call sites; Step 3b checks for existing v2 permission names (SDK constants, feature flags, KSL context) before applying naming convention; Step 1 asks "new type vs workspace extension" when interview language is ambiguous; Step 7 confirms platform_default on viewer role with EM before finalizing; all URL inputs (codebase_ref, rbac_config_path, inventory_api_path) are cloned locally before analysis.
